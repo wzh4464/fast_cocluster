@@ -215,6 +215,17 @@ impl ProbabilisticPartitioner {
         n_blocks: usize,
         seed: u64,
     ) -> Result<PartitionResult, PartitionError> {
+        self.partition_for_iteration(matrix, m_blocks, n_blocks, 0, seed)
+    }
+
+    pub(crate) fn partition_for_iteration(
+        &self,
+        matrix: &Array2<f64>,
+        m_blocks: usize,
+        n_blocks: usize,
+        base_seed: u64,
+        iteration: u64,
+    ) -> Result<PartitionResult, PartitionError> {
         let n_rows = matrix.nrows();
         let n_cols = matrix.ncols();
 
@@ -222,7 +233,16 @@ impl ProbabilisticPartitioner {
             return Err(PartitionError::InsufficientData);
         }
 
-        let mut rng = StdRng::seed_from_u64(seed);
+        let mut rng = if base_seed == 0 {
+            // Preserve existing single-seed calls and the default partition sequence.
+            StdRng::seed_from_u64(iteration)
+        } else {
+            // Keep all 64 bits of both inputs, independent of the iteration count.
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&base_seed.to_le_bytes());
+            seed[8..16].copy_from_slice(&iteration.to_le_bytes());
+            StdRng::from_seed(seed)
+        };
 
         // Randomly assign rows to m_blocks groups
         let mut row_indices: Vec<usize> = (0..n_rows).collect();

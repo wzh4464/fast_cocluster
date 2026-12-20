@@ -2,7 +2,7 @@
 """
 Memory profiling: Measure peak RSS for each method on each dataset.
 
-Uses resource.getrusage() to measure peak memory within the Python process.
+Each method and seed runs in a fresh process with its own peak RSS.
 For R1-RC3: peak memory per method per dataset.
 
 Usage:
@@ -10,7 +10,8 @@ Usage:
 """
 
 import sys
-import os
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 import time
 import json
 import resource
@@ -66,13 +67,16 @@ def get_peak_rss_mb():
 
 
 def measure_method(method_fn, X, n_clusters, seed):
-    """Run a method and measure absolute peak RSS (since process start) and time."""
-    import gc
-    gc.collect()
+    """Isolate ru_maxrss, which cannot be reset in a reused worker."""
+    with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as worker:
+        return worker.submit(_measure_in_child, method_fn, X, n_clusters, seed).result()
 
-    t0 = time.time()
+
+def _measure_in_child(method_fn, X, n_clusters, seed):
+    # Read the peak before returning predictions. Exclude startup and IPC from time.
+    t0 = time.perf_counter()
     pred_labels = method_fn(X, n_clusters, seed)
-    elapsed = time.time() - t0
+    elapsed = time.perf_counter() - t0
 
     rss_after = get_peak_rss_mb()
     return pred_labels, elapsed, rss_after

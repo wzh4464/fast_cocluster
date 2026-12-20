@@ -1,5 +1,6 @@
 /// Run SCC baseline + DiMergeCo on full Classic4 (6460×4667)
 /// with randomized SVD, compare to previous full-SVD results.
+/// The sweep script passes `paper M N T_p THREADS SEEDS` for one summary row.
 use fast_cocluster::dimerge_co::*;
 use fast_cocluster::matrix::Matrix;
 use fast_cocluster::pipeline::{Clusterer, SVDClusterer};
@@ -40,6 +41,9 @@ fn calculate_nmi(true_labels: &[usize], pred_labels: &[usize]) -> f64 {
 
 fn calculate_ari(true_labels: &[usize], pred_labels: &[usize]) -> f64 {
     let n = true_labels.len();
+    if n < 2 {
+        return 0.0;
+    }
     let k_true = *true_labels.iter().max().unwrap_or(&0) + 1;
     let k_pred = *pred_labels.iter().max().unwrap_or(&0) + 1;
 
@@ -88,16 +92,90 @@ fn extract_labels(submatrices: &[Submatrix<'_, f64>], n_rows: usize, k: usize) -
     model.predict(dataset).targets.to_vec()
 }
 
+struct SweepConfig {
+    m: usize,
+    n: usize,
+    tp: usize,
+    threads: usize,
+    seeds: usize,
+}
+
+impl SweepConfig {
+    fn parse(args: &[String]) -> Result<Self, Box<dyn std::error::Error>> {
+        let [dataset, m, n, tp, threads, seeds] = args else {
+            return Err("usage: run_single_baseline paper M N T_p THREADS SEEDS".into());
+        };
+        let config = Self {
+            m: m.parse()?,
+            n: n.parse()?,
+            tp: tp.parse()?,
+            threads: threads.parse()?,
+            seeds: seeds.parse()?,
+        };
+        if dataset != "paper" || config.threads == 0 || config.seeds == 0 {
+            return Err("expected the paper dataset and positive thread and seed counts".into());
+        }
+        if !matches!((config.m, config.n, config.tp), (0, 0, 0) | (2.., 1.., 1..)) {
+            return Err("use 0 0 0 for SCC or M >= 2, N >= 1, T_p >= 1 for DiMergeCo".into());
+        }
+        Ok(config)
+    }
+
+    fn run(&self, matrix: &Matrix<f64>, labels: &[usize]) -> Result<String, Box<dyn std::error::Error>> {
+        let Self { m, n, tp, threads, seeds } = *self;
+        let k = 4;
+        let mut scores = [Vec::new(), Vec::new(), Vec::new()];
+        for seed in 0..seeds as u64 {
+            let scc = SVDClusterer::new(k, 0.1).with_seed(seed);
+            let start = Instant::now();
+            let blocks = if tp == 0 {
+                scc.cluster(matrix)?
+            } else {
+                DiMergeCoClusterer::new(
+                    k, matrix.rows, 0.05, scc, HierarchicalMergeConfig::default(),
+                    threads, tp, m, n,
+                )?
+                .with_base_seed(seed)
+                .run(matrix)?
+                .submatrices
+            };
+            scores[2].push(start.elapsed().as_secs_f64());
+            let pred = extract_labels(&blocks, matrix.rows, k);
+            scores[0].push(calculate_nmi(labels, &pred));
+            scores[1].push(calculate_ari(labels, &pred));
+        }
+        let name = if tp == 0 { "baseline".to_owned() } else { format!("{m}x{n}_tp{tp}") };
+        let mut row = format!("{name} {m} {n} {tp}");
+        for values in scores {
+            let mean = values.iter().sum::<f64>() / seeds as f64;
+            let variance = values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / seeds as f64;
+            row.push_str(&format!(" {mean:.6} {:.6}", variance.sqrt()));
+        }
+        Ok(row)
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let config = (!args.is_empty()).then(|| SweepConfig::parse(&args)).transpose()?;
+    let log_level = if config.is_some() { "warn" } else { "info" };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(log_level))
         .format_timestamp_millis()
         .init();
 
     let array: Array2<f64> = ndarray_npy::read_npy("data/classic4_paper.npy")?;
     let labels_array: ndarray::Array1<i64> = ndarray_npy::read_npy("data/classic4_paper_labels.npy")?;
-    let true_labels: Vec<usize> = labels_array.iter().map(|&x| x as usize).collect();
+    let true_labels = labels_array.iter().copied().map(usize::try_from).collect::<Result<Vec<_>, _>>()?;
     let (rows, cols) = (array.nrows(), array.ncols());
+    if rows != true_labels.len() {
+        return Err("Classic4 row and label counts differ".into());
+    }
     let matrix = Matrix::new(array);
+    if let Some(config) = config {
+        rayon::ThreadPoolBuilder::new().num_threads(config.threads).build_global()?;
+        println!("{}", config.run(&matrix, &true_labels)?);
+        return Ok(());
+    }
 
     println!("Full Classic4: {} x {}", rows, cols);
     println!("Running SCC baseline (randomized SVD)...");
@@ -208,4 +286,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "1930.3");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sweep_runs_one_configuration_and_reports_all_three_metrics() {
+        let matrix = Matrix::new(Array2::from_shape_fn((40, 40), |(i, j)| {
+            if i / 10 == j / 10 { 5.0 } else { 0.1 }
+        }));
+        let labels: Vec<_> = (0..40).map(|i| i / 10).collect();
+        for (args, prefix) in [
+            ("paper 0 0 0 1 2", "baseline 0 0 0"),
+            ("paper 2 2 1 1 2", "2x2_tp1 2 2 1"),
+        ] {
+            let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+            let row = SweepConfig::parse(&args).unwrap().run(&matrix, &labels).unwrap();
+            assert!(row.starts_with(prefix));
+            let values: Vec<f64> = row.split_whitespace().skip(4).map(|x| x.parse().unwrap()).collect();
+            assert_eq!(values.len(), 6);
+            assert!(values.iter().all(|v| v.is_finite()));
+            if prefix.starts_with("baseline") {
+                assert_eq!(&values[..4], &[1., 0., 1., 0.]);
+            }
+        }
+    }
+
+    #[test]
+    fn sweep_rejects_empty_runs_and_partial_baseline_arguments() {
+        for args in ["paper 2 2 1 1 0", "paper 0 2 1 1 1", "paper 2 2 1 0 1"] {
+            let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+            assert!(SweepConfig::parse(&args).is_err());
+        }
+    }
 }

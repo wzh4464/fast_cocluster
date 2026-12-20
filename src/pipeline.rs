@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
@@ -9,6 +8,7 @@ use nalgebra::DMatrix;
 use serde::{Deserialize, Serialize};
 
 use crate::cocluster::Coclusterer;
+use crate::dimerge_co::LocalClusterer;
 use crate::scoring::{CompatibilityScorer, ExponentialScorer, PearsonScorer, Scorer};
 use crate::submatrix::Submatrix;
 use crate::matrix::Matrix;
@@ -62,11 +62,18 @@ pub trait Clusterer: Send + Sync {
 pub struct SVDClusterer {
     k: usize,
     tol: f64,
+    seed: Option<u64>,
 }
 
 impl SVDClusterer {
     pub fn new(k: usize, tol: f64) -> Self {
-        Self { k, tol }
+        Self { k, tol, seed: None }
+    }
+
+    /// Fix the Gaussian projection used by randomized SVD for repeatable experiments.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
+        self
     }
 }
 
@@ -75,43 +82,45 @@ impl Clusterer for SVDClusterer {
         &self,
         matrix: &'matrix_life Matrix<f64>
     ) -> Result<Vec<Submatrix<'matrix_life, f64>>, Box<dyn Error>> {
-        let mut coclusterer = Coclusterer::new(matrix.data.clone(), self.k as usize, self.tol as f64);
-        let assignments = coclusterer.cocluster()?;
+        self.cluster_local(&matrix.data)
+    }
 
-        // 将assignments转换为Submatrix列表
-        let mut cluster_map: HashMap<usize, Vec<usize>> = HashMap::new();
-        let n_rows = matrix.data.nrows(); // matrix.data is Array2<f64>
+    fn name(&self) -> &str {
+        "SVD"
+    }
+}
+
+impl LocalClusterer for SVDClusterer {
+    fn cluster_local<'a>(
+        &self,
+        matrix: &'a Array2<f64>,
+    ) -> Result<Vec<Submatrix<'a, f64>>, Box<dyn Error>> {
+        let assignments = Coclusterer::new(matrix.view(), self.k, self.tol)
+            .cocluster_with_seed(self.seed)?;
+
+        // Stable cluster order also keeps the consensus membership columns stable.
+        let mut cluster_map = vec![Vec::new(); self.k];
+        let n_rows = matrix.nrows();
 
         for (idx, &cluster) in assignments.iter().enumerate() {
             if cluster == usize::MAX {
                 continue; // skip zero-embedding samples (unassigned)
             }
-            cluster_map
-                .entry(cluster)
-                .or_insert_with(Vec::new)
-                .push(idx);
+            cluster_map[cluster].push(idx);
         }
 
         let mut submatrices = Vec::new();
-        for (_, indices) in cluster_map {
+        for indices in cluster_map {
             let (rows, cols): (Vec<_>, Vec<_>) = indices.into_iter().partition(|&idx| idx < n_rows);
 
             let cols: Vec<_> = cols.into_iter().map(|idx| idx - n_rows).collect();
 
-            if !rows.is_empty() && !cols.is_empty() {
-                // Use from_indices from crate::submatrix
-                // matrix.data is Array2<f64>, which is what from_indices expects
-                if let Some(submatrix) = crate::submatrix::Submatrix::from_indices(&matrix.data, &rows, &cols) {
-                    submatrices.push(submatrix);
-                }
+            if let Some(submatrix) = Submatrix::new(matrix, rows, cols) {
+                submatrices.push(submatrix);
             }
         }
 
         Ok(submatrices)
-    }
-
-    fn name(&self) -> &str {
-        "SVD"
     }
 }
 

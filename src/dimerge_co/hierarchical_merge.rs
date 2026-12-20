@@ -277,38 +277,35 @@ impl HierarchicalMerger {
         right_clusters: &[Submatrix<'a, f64>],
         overlap_threshold: f64,
     ) -> Result<(Vec<Submatrix<'a, f64>>, f64), MergeError> {
-        let num_comparisons = left_clusters.len() * right_clusters.len();
-
-        if num_comparisons == 0 {
+        if left_clusters.is_empty() || right_clusters.is_empty() {
             return Ok((Vec::new(), 0.0));
         }
 
-        // Parallel: compute all overlaps and collect matching pairs
-        let results: Vec<(Option<Submatrix<'a, f64>>, f64)> = left_clusters
+        // Keep only matches and a running score per worker, never a full pair table.
+        let (merged, total_overlap) = left_clusters
             .par_iter()
-            .flat_map(|left_cluster| {
-                right_clusters
-                    .iter()
-                    .map(move |right_cluster| {
-                        let overlap = self.compute_overlap(left_cluster, right_cluster);
+            .fold(
+                || (Vec::new(), 0.0),
+                |(mut matches, mut sum), left| {
+                    for right in right_clusters {
+                        let overlap = self.compute_overlap(left, right);
+                        sum += overlap;
                         if overlap >= overlap_threshold {
-                            (self.compute_union_cluster(left_cluster, right_cluster), overlap)
-                        } else {
-                            (None, overlap)
+                            matches.extend(self.compute_union_cluster(left, right));
                         }
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+                    }
+                    (matches, sum)
+                },
+            )
+            .reduce(
+                || (Vec::new(), 0.0),
+                |(mut left, a), (right, b)| {
+                    left.extend(right);
+                    (left, a + b)
+                },
+            );
 
-        // Aggregate results
-        let total_overlap: f64 = results.iter().map(|(_, o)| o).sum();
-        let merged: Vec<Submatrix<'a, f64>> = results
-            .into_iter()
-            .filter_map(|(cluster, _)| cluster)
-            .collect();
-
-        let score = total_overlap / num_comparisons as f64;
+        let score = total_overlap / (left_clusters.len() as f64 * right_clusters.len() as f64);
         Ok((merged, score))
     }
 
@@ -445,6 +442,35 @@ mod tests {
         let (merged, score) = merger.merge_union(&left, &right).unwrap();
         assert_eq!(merged.len(), 3); // 2 unique + 1 new
         assert!(score > 0.0);
+    }
+
+    #[test]
+    fn intersection_scores_every_pair_and_counts_empty_merges() {
+        let data = Array2::ones((3, 3));
+        let merger = HierarchicalMerger::new(HierarchicalMergeConfig {
+            merge_strategy: MergeStrategy::Intersection { overlap_threshold: 0.75 },
+            ..Default::default()
+        });
+        let a = create_test_submatrix(&data, vec![0], vec![0]);
+        let b = create_test_submatrix(&data, vec![1], vec![1]);
+        let partial = create_test_submatrix(&data, vec![0, 2], vec![0, 2]);
+        let tree = merger.build_merge_tree(vec![
+            vec![a.clone(), b.clone()],
+            vec![b, partial, a.clone()],
+            vec![a],
+        ]).unwrap();
+
+        // The left merge matches two pairs. A third pair contributes 0.5 below threshold.
+        let matched = &tree.left.as_ref().unwrap().cocluster_result;
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].row_indices, [0]);
+        assert_eq!(matched[1].row_indices, [1]);
+        let metrics = HierarchicalMerger::collect_round_metrics(&tree);
+        assert_eq!(metrics[0].num_merges, 0);
+        assert_eq!(metrics[1].num_merges, 2);
+        assert!((metrics[1].avg_merge_score - 2.5 / 12.).abs() < 1e-12);
+        assert_eq!(metrics[2].num_merges, 1);
+        assert_eq!(metrics[2].avg_merge_score, 0.);
     }
 
     #[test]

@@ -19,6 +19,8 @@ use fast_cocluster::submatrix::Submatrix;
 use ndarray::Array2;
 use std::time::Instant;
 
+const BENCHMARK_SEED: u64 = 0;
+
 // ---------------------------------------------------------------------------
 // Metrics
 // ---------------------------------------------------------------------------
@@ -138,6 +140,7 @@ fn extract_labels_from_submatrices(
 ) -> Vec<usize> {
     use linfa::prelude::*;
     use linfa_clustering::KMeans;
+    use ndarray_rand::rand::{rngs::StdRng, SeedableRng};
 
     if submatrices.is_empty() {
         return vec![0; n_rows];
@@ -152,11 +155,31 @@ fn extract_labels_from_submatrices(
         }
     }
     let dataset = DatasetBase::from(membership);
-    let model = KMeans::params(k)
+    let model = KMeans::params_with_rng(k, StdRng::seed_from_u64(BENCHMARK_SEED))
         .max_n_iterations(300)
         .fit(&dataset)
         .expect("K-means failed");
     model.predict(dataset).targets.to_vec()
+}
+
+#[test]
+fn repeated_scc_and_consensus_extraction_use_the_same_rows_and_labels() {
+    // Exceed the randomized SVD threshold using a small, non-separable matrix.
+    let array = Array2::from_shape_fn((64, 80), |(i, j)| {
+        ((i * j * 37 + i * 17 + j * 231) % 113) as f64 + 1.0
+    });
+    let run = || {
+        let clusters = SVDClusterer::new(4, 0.1)
+            .with_seed(BENCHMARK_SEED)
+            .cluster_local(&array)
+            .unwrap();
+        assert!(!clusters.is_empty());
+        assert!(clusters.iter().all(|sm| sm.data.as_ptr() == array.as_ptr()));
+        extract_labels_from_submatrices(&clusters, array.nrows(), 4)
+    };
+    let labels = run();
+    assert_eq!(labels.len(), array.nrows());
+    assert_eq!(run(), labels);
 }
 
 // ---------------------------------------------------------------------------
@@ -185,7 +208,7 @@ fn make_tri_config(k: usize) -> TriFactorConfig {
         inner_iter: 10,
         n_init: 1,
         tol: 1e-9,
-        seed: Some(0),
+        seed: Some(BENCHMARK_SEED),
         timeout_secs: None,
     }
 }
@@ -251,13 +274,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
     // -----------------------------------------------------------------------
-    // 1. SCC (SVD + KMeans, standalone via ClustererAdapter)
+    // 1. SCC (SVD + KMeans on the same borrowed array as the other methods)
     // -----------------------------------------------------------------------
     // Move array into Matrix once — reused by all methods
     let matrix = Matrix::new(array);
 
     {
-        let scc = ClustererAdapter::new(SVDClusterer::new(k, 0.1));
+        let scc = SVDClusterer::new(k, 0.1).with_seed(BENCHMARK_SEED);
         results.push(run_standalone("SCC", &scc, &matrix.data));
     }
 
@@ -360,7 +383,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let label = format!("DiMergeCo-SCC_tp{}", tp);
         println!("\nRunning {} (2x2 blocks)...", label);
         let start = Instant::now();
-        let local = ClustererAdapter::new(SVDClusterer::new(k, 0.1));
+        let local = SVDClusterer::new(k, 0.1).with_seed(BENCHMARK_SEED);
         let num_threads = num_cpus::get();
         match DiMergeCoClusterer::new(
             k,

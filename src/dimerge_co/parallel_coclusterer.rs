@@ -211,11 +211,12 @@ impl<L: LocalClusterer> DiMergeCoClusterer<L> {
                 .into_par_iter()
                 .map(|iter| {
                     // Random block partitioning with different seed each iteration
-                    let partition_result = self.partitioner.partition_random_blocks(
+                    let partition_result = self.partitioner.partition_for_iteration(
                         &matrix.data,
                         self.m_blocks,
                         self.n_blocks,
-                        self.base_seed.wrapping_mul(2654435761).wrapping_add(iter as u64),
+                        self.base_seed,
+                        iter as u64,
                     ).map_err(DiMergeCoError::Partition)?;
 
                     let n_parts = partition_result.partitions.len();
@@ -371,6 +372,42 @@ mod tests {
                 Ok(vec![])
             }
         }
+    }
+
+    #[test]
+    fn partition_sequences_do_not_overlap_after_seed_arithmetic_wraps() {
+        struct WholeBlock;
+        impl LocalClusterer for WholeBlock {
+            fn cluster_local<'a>(
+                &self,
+                matrix: &'a Array2<f64>,
+            ) -> Result<Vec<Submatrix<'a, f64>>, Box<dyn Error>> {
+                let rows = (0..matrix.nrows()).collect();
+                let cols = (0..matrix.ncols()).collect();
+                Ok(vec![Submatrix::new(matrix, rows, cols).unwrap()])
+            }
+        }
+
+        let input = Matrix::new(Array2::ones((40, 10)));
+        let groups = |seed, iterations| {
+            DiMergeCoClusterer::new(
+                2, 40, 0.05, WholeBlock, HierarchicalMergeConfig::default(), 2, iterations, 2, 1,
+            )
+            .unwrap()
+            .with_base_seed(seed)
+            .run(&input)
+            .unwrap()
+            .submatrices
+            .into_iter()
+            .map(|sm| sm.row_indices)
+            .collect::<Vec<_>>()
+        };
+        let first = groups(0, 2);
+        assert_eq!(first, groups(0, 2));
+        // The old wrapping multiplier maps this seed at iteration 0 to seed 0's iteration 1.
+        let second = groups(14_962_265_741_255_716_689, 1);
+        assert_eq!(second.len(), 2);
+        assert!(second.iter().all(|group| !first.contains(group)));
     }
 
     #[test]

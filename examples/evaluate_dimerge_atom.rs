@@ -22,6 +22,9 @@ use ndarray::Array2;
 use std::env;
 use std::time::Instant;
 
+#[path = "common/rcv1.rs"]
+mod rcv1;
+
 fn calculate_nmi(true_labels: &[usize], pred_labels: &[usize]) -> f64 {
     assert_eq!(true_labels.len(), pred_labels.len(), "label length mismatch");
     let n = true_labels.len() as f64;
@@ -201,25 +204,24 @@ fn evaluate_dataset(dataset_name: &str, data_path: &str, labels_path: &str) {
     );
 
     let k = 4;
-    let num_threads = 16;
     let tp = 10;
     // Block configuration depends on data sparsity and size.
     // For large sparse datasets (RCV1): use row-only partitioning (n_blocks=1)
     // because random column splits destroy sparse TF-IDF signal.
     // For moderate datasets: use square grids.
-    let (m_blocks, n_blocks) = if cols > 10000 {
-        (8, 1)  // RCV1-scale: row-only, each block sees full vocabulary
+    let (m_blocks, n_blocks, num_threads) = if cols > 10000 {
+        rcv1::row_partition_settings(rows, cols)
     } else if rows > 2000 || cols > 2000 {
-        (4, 4)  // Classic4-paper scale
+        (4, 4, 16)  // Classic4-paper scale
     } else {
-        (2, 2)  // Small datasets
+        (2, 2, 16)  // Small datasets
     };
 
     // --- Standalone Spectral baseline for comparison ---
     println!("\n--- Standalone Baseline ---");
     {
         let start = Instant::now();
-        let clusterer = ClustererAdapter::new(SVDClusterer::new(k, 0.1));
+        let clusterer = SVDClusterer::new(k, 0.1);
         match clusterer.cluster_local(&array) {
             Ok(subs) => {
                 let runtime = start.elapsed().as_secs_f64();
@@ -242,7 +244,7 @@ fn evaluate_dataset(dataset_name: &str, data_path: &str, labels_path: &str) {
     // DiMergeCo + Spectral
     {
         let start = Instant::now();
-        let local = ClustererAdapter::new(SVDClusterer::new(k, 0.1));
+        let local = SVDClusterer::new(k, 0.1);
         match DiMergeCoClusterer::new(k, rows, 0.05, local, HierarchicalMergeConfig::default(), num_threads, tp, m_blocks, n_blocks) {
             Ok(c) => match c.run(&matrix) {
                 Ok(result) => {

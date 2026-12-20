@@ -12,7 +12,7 @@
  * 18-06-2024		Zihan	Refactor Coclusterer and Add Utility Functions
 **/
 // src/cocluster.rs
-use ndarray::{s, Array2};
+use ndarray::{s, Array2, ArrayBase, Data, Ix2, OwnedRepr};
 use ndarray_linalg::SVD as NdarraySVD;
 extern crate nalgebra as na;
 use crate::util::are_equivalent_classifications;
@@ -22,9 +22,9 @@ use linfa::prelude::*;
 use linfa_clustering::KMeans as LinfaKMeans;
 
 /// A co-clustering structure that performs k-means clustering on the rows and columns of a matrix.
-pub struct Coclusterer {
+pub struct Coclusterer<S: Data<Elem = f64> = OwnedRepr<f64>> {
     /// The matrix to be co-clustered.
-    matrix: Array2<f64>,
+    matrix: ArrayBase<S, Ix2>,
     /// The number of rows in the matrix.
     row: usize,
     /// The number of columns in the matrix.
@@ -35,30 +35,19 @@ pub struct Coclusterer {
     tol: f64,
 }
 
-/// Clones a 2D ndarray array view into a nalgebra DMatrix.
-///
-/// # Arguments
-///
-/// * `array_view` - The 2D array view to clone.
-///
-/// # Returns
-///
-/// * A DMatrix containing the cloned data.
-
-impl Coclusterer {
-    /// Creates a new `Coclusterer`.
+impl<S: Data<Elem = f64>> Coclusterer<S> {
+    /// Creates a new `Coclusterer` from an owned matrix or a borrowed view.
     ///
     /// # Arguments
     ///
     /// * `matrix` - The matrix to be co-clustered.
-    /// * `m` - The number of row clusters.
-    /// * `n` - The number of column clusters.
+    /// * `k` - The number of clusters.
     /// * `tol` - The tolerance for score.
     ///
     /// # Returns
     ///
     /// * A new `Coclusterer`.
-    pub fn new(matrix: Array2<f64>, k: usize, tol: f64) -> Coclusterer {
+    pub fn new(matrix: ArrayBase<S, Ix2>, k: usize, tol: f64) -> Self {
         let row = matrix.shape()[0];
         let col = matrix.shape()[1];
         Coclusterer {
@@ -76,6 +65,10 @@ impl Coclusterer {
     ///
     /// * A vector that gives the groupiong of the rows and columns.
     pub(crate) fn cocluster(&mut self) -> Result<Vec<usize>, &'static str> {
+        self.cocluster_with_seed(None)
+    }
+
+    pub(crate) fn cocluster_with_seed(&self, seed: Option<u64>) -> Result<Vec<usize>, &'static str> {
         log::info!(
             "Coclusterer::cocluster: 矩阵 {}×{}, k={}",
             self.row, self.col, self.k
@@ -119,7 +112,7 @@ impl Coclusterer {
 
         let k = self.k;
         log::info!("  SVD 开始 ({}×{} 归一化矩阵, ndarray-linalg/OpenBLAS)...", self.row, self.col);
-        let (u_mat, v_mat) = perform_svd(&normalized, k)?;
+        let (u_mat, v_mat) = perform_svd(normalized, k, seed)?;
         log::info!("  SVD 完成 [{} ms]", svd_start.elapsed().as_millis());
 
         // 拼接 u, v → f 矩阵 (row+col, k)
@@ -199,8 +192,9 @@ impl Coclusterer {
 /// reconstructed with zero embeddings in the output U and V matrices.
 /// If LAPACK dgesdd fails, falls back to nalgebra SVD.
 fn perform_svd(
-    matrix: &Array2<f64>,
+    matrix: Array2<f64>,
     k: usize,
+    seed: Option<u64>,
 ) -> Result<(Array2<f64>, Array2<f64>), &'static str> {
     let nrows = matrix.nrows();
     let ncols = matrix.ncols();
@@ -239,9 +233,10 @@ fn perform_svd(
                 reduced[[new_r, new_c]] = matrix[[orig_r, orig_c]];
             }
         }
+        drop(matrix);
         reduced
     } else {
-        matrix.clone()
+        matrix
     };
 
     // Use randomized SVD when k is much smaller than matrix dimensions (huge speedup).
@@ -254,7 +249,7 @@ fn perform_svd(
             "  SVD: using randomized truncated SVD (k={} << min_dim={})",
             k, min_dim
         );
-        randomized_svd(&reduced, k, 10, 3)?
+        randomized_svd(&reduced, k, 10, 3, seed)?
     } else {
         log::info!(
             "  SVD: using full LAPACK SVD (k={}, min_dim={})",
@@ -350,7 +345,9 @@ fn randomized_svd(
     k: usize,
     n_oversampling: usize,
     n_power_iter: usize,
+    seed: Option<u64>,
 ) -> Result<(Array2<f64>, Array2<f64>), &'static str> {
+    use ndarray_rand::rand::{rngs::StdRng, SeedableRng};
     use ndarray_rand::rand_distr::StandardNormal;
     use ndarray_rand::RandomExt;
 
@@ -363,7 +360,10 @@ fn randomized_svd(
     );
 
     // Step 1: Random Gaussian projection matrix Omega (n x l)
-    let omega: Array2<f64> = Array2::random((n, l), StandardNormal);
+    let omega: Array2<f64> = match seed {
+        Some(seed) => Array2::random_using((n, l), StandardNormal, &mut StdRng::seed_from_u64(seed)),
+        None => Array2::random((n, l), StandardNormal),
+    };
 
     // Step 2: Y = A * Omega (m x l)
     let mut y = matrix.dot(&omega);
