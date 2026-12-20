@@ -24,7 +24,7 @@ pub struct TriFactorConfig {
     pub n_init: usize,
     pub tol: f64,
     pub seed: Option<u64>,
-    /// Optional timeout in seconds. If set, factorization aborts early when exceeded.
+    /// Non-positive, non-finite or out-of-range durations disable the timeout.
     pub timeout_secs: Option<f64>,
 }
 
@@ -95,12 +95,17 @@ pub fn run_tri_factorization(
     let mut best_g = Array2::zeros((m, l));
 
     let base_seed = config.seed.unwrap_or(42);
-    let timeout = config.timeout_secs
-        .filter(|&s| s.is_finite() && s > 0.0)
-        .map(Duration::from_secs_f64);
+    let timeout = config
+        .timeout_secs
+        .filter(|&s| s > 0.0)
+        .and_then(|s| Duration::try_from_secs_f64(s).ok());
     let start = Instant::now();
+    let expired = || timeout.is_some_and(|limit| start.elapsed() >= limit);
 
-    for init_idx in 0..config.n_init {
+    'restarts: for init_idx in 0..config.n_init {
+        if expired() {
+            break;
+        }
         let seed = base_seed.wrapping_add(init_idx as u64);
         let mut rng = StdRng::seed_from_u64(seed);
 
@@ -108,20 +113,14 @@ pub fn run_tri_factorization(
         let mut s = Array2::random_using((k, l), Uniform::new(0.0, 1.0), &mut rng);
         let mut g = Array2::random_using((m, l), Uniform::new(0.0, 1.0), &mut rng);
 
-        let mut prev_criterion = f64::NEG_INFINITY;
-        let mut timed_out = false;
+        let mut last_criterion: Option<f64> = None;
 
         for _outer in 0..config.max_iter {
-            // Check timeout
-            if let Some(limit) = timeout {
-                if start.elapsed() > limit {
-                    timed_out = true;
-                    break;
-                }
-            }
-
             // Inner MUR updates (no normalization)
             for _inner in 0..config.inner_iter {
+                if expired() {
+                    break 'restarts;
+                }
                 updater.update_f(x, &mut f, &s, &g);
                 updater.update_g(x, &f, &s, &mut g);
                 updater.update_s(x, &f, &mut s, &g);
@@ -129,29 +128,27 @@ pub fn run_tri_factorization(
 
             // Normalize and check convergence
             updater.normalize(x, &mut f, &mut s, &mut g);
+            if expired() {
+                break 'restarts;
+            }
             let criterion = updater.compute_criterion(x, &f, &s, &g);
-            if (criterion - prev_criterion).abs() <= config.tol {
+            let previous = last_criterion.replace(criterion);
+            if previous.is_some_and(|value| (criterion - value).abs() <= config.tol) {
                 break;
-            }
-            prev_criterion = criterion;
-        }
-
-        // Skip scoring if this init timed out (may have done zero updates)
-        if !timed_out {
-            let final_criterion = updater.compute_criterion(x, &f, &s, &g);
-            if final_criterion < best_criterion {
-                best_criterion = final_criterion;
-                best_f = f;
-                best_s = s;
-                best_g = g;
             }
         }
 
-        // Check timeout before starting next init
-        if let Some(limit) = timeout {
-            if start.elapsed() > limit {
-                break;
-            }
+        // A final update or the criterion itself can consume the remaining time.
+        if expired() {
+            break;
+        }
+        let final_criterion =
+            last_criterion.unwrap_or_else(|| updater.compute_criterion(x, &f, &s, &g));
+        if !expired() && final_criterion < best_criterion {
+            best_criterion = final_criterion;
+            best_f = f;
+            best_s = s;
+            best_g = g;
         }
     }
 
@@ -259,5 +256,60 @@ pub fn build_submatrices_from_labels<'a>(
             }
         }
         submatrices
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atom::nbvd::NbvdUpdater;
+
+    #[test]
+    fn an_expired_last_update_cannot_replace_a_completed_restart() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        type A = Array2<f64>;
+        struct Updater(AtomicUsize);
+        impl TriFactorUpdater for Updater {
+            fn update_f(&self, _: &A, _: &mut A, _: &A, _: &A) {}
+            fn update_g(&self, _: &A, _: &A, _: &A, _: &mut A) {}
+            fn update_s(&self, _: &A, _: &A, _: &mut A, _: &A) {}
+            fn normalize(&self, _: &A, f: &mut A, _: &mut A, _: &mut A) {
+                let restart = self.0.fetch_add(1, Ordering::Relaxed);
+                if restart == 1 {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                f.fill((restart + 1) as f64);
+            }
+            fn compute_criterion(&self, _: &A, f: &A, _: &A, _: &A) -> f64 {
+                2.0 - f[[0, 0]]
+            }
+        }
+
+        let config = TriFactorConfig {
+            max_iter: 1,
+            inner_iter: 1,
+            n_init: 2,
+            timeout_secs: Some(0.04),
+            ..Default::default()
+        };
+        let result = run_tri_factorization(&config, &Updater(AtomicUsize::new(0)), &A::eye(2));
+        assert_eq!(result.f[[0, 0]], 1.0);
+    }
+
+    #[test]
+    fn invalid_or_out_of_range_timeouts_are_disabled() {
+        let x = Array2::eye(3);
+        let mut config = TriFactorConfig {
+            max_iter: 1,
+            inner_iter: 1,
+            ..Default::default()
+        };
+        let expected = run_tri_factorization(&config, &NbvdUpdater, &x);
+        for seconds in [-1., 0., f64::NAN, f64::INFINITY, f64::MAX] {
+            config.timeout_secs = Some(seconds);
+            let result = run_tri_factorization(&config, &NbvdUpdater, &x);
+            assert_eq!(result.f, expected.f);
+        }
     }
 }

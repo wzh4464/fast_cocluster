@@ -50,6 +50,8 @@ def _patch_sklearn_compat():
 def _setup_nmtfcoclust_imports():
     """Create fake coclust-like package structure for NMTFcoclust models."""
     _patch_sklearn_compat()
+    if str(BASELINES_DIR) not in sys.path:
+        sys.path.insert(0, str(BASELINES_DIR))
     import coclust_shim
 
     nmtfcoclust_dir = BASELINES_DIR / "NMTFcoclust"
@@ -79,13 +81,10 @@ def _setup_nmtfcoclust_imports():
     sys.modules["_nmtf_parent.io"] = io_pkg
     sys.modules["_nmtf_parent.io.input_checking"] = input_checking_mod
 
-    if str(BASELINES_DIR) not in sys.path:
-        sys.path.insert(0, str(BASELINES_DIR))
-
     return models_dir
 
 
-def _load_nmtfcoclust_model(model_filename, class_name):
+def _load_nmtfcoclust_model(model_filename, class_name, seed):
     """Load a NMTFcoclust model class by patching its module's package."""
     import importlib.util
 
@@ -104,13 +103,14 @@ def _load_nmtfcoclust_model(model_filename, class_name):
     spec = importlib.util.spec_from_file_location(
         f"_nmtf_parent.Models.{model_filename[:-3]}",
         filepath,
-        submodule_search_locations=[]
     )
     mod = importlib.util.module_from_spec(spec)
-    mod.__package__ = "_nmtf_parent.Models"
     sys.modules[spec.name] = mod
     code = compile(source, str(filepath), "exec")
     exec(code, mod.__dict__)
+    # The bundled models initialize factors with a module-level `rand` even
+    # when their constructors receive random_state. Keep those draws local.
+    mod.rand = np.random.RandomState(seed).rand
     return getattr(mod, class_name)
 
 
@@ -196,7 +196,7 @@ class DiMergeCo:
             row_groups = random_split(row_indices, self.m_blocks, rng_rows)
             col_groups = random_split(col_indices, self.n_blocks, rng_cols)
 
-            for rg, cg in product(row_groups, col_groups):
+            for block, (rg, cg) in enumerate(product(row_groups, col_groups)):
                 if len(rg) == 0 or len(cg) == 0:
                     continue
 
@@ -206,9 +206,10 @@ class DiMergeCo:
                 else:
                     X_sub = X[np.ix_(rg, cg)]
 
-                # Run atom co-clusterer
+                # Derive a reproducible uint32 independently of partition draws.
+                atom_seed = int(np.random.SeedSequence([seed, t, block]).generate_state(1)[0])
                 try:
-                    local_labels = self.atom_fn(X_sub, self.k, seed=t)
+                    local_labels = self.atom_fn(X_sub, self.k, seed=atom_seed)
                 except Exception as e:
                     print(f"    [warn] atom failed on block "
                           f"({len(rg)}x{len(cg)}), iter {t}: {e}")
@@ -283,7 +284,7 @@ def atom_scc_dhillon(X_sub, k, seed=0):
     if n_svs < 1:
         return np.zeros(X_sp.shape[0], dtype=int)
 
-    U, s, Vt = svds(An, k=n_svs)
+    U, s, Vt = svds(An, k=n_svs, rng=seed)
     V = Vt.T
 
     Z = np.vstack([U, V])
@@ -298,11 +299,18 @@ def atom_spectralcc(X_sub, k, seed=0):
     """sklearn SpectralCoclustering — uses ceil(log2(k)) SVs."""
     from sklearn.cluster import SpectralCoclustering
     from scipy.sparse import csr_matrix
+    from scipy.sparse.linalg import svds
+
+    class SeededSpectralCC(SpectralCoclustering):
+        def _svd(self, array, n_components, n_discard):
+            # sklearn's ARPACK branch omits random_state when calling svds.
+            u, _, vt = svds(array, k=n_components, ncv=self.n_svd_vecs,
+                            rng=self.random_state)
+            return u[:, n_discard:], vt[n_discard:].T
 
     X_sp = csr_matrix(X_sub) if not sparse.issparse(X_sub) else csr_matrix(X_sub)
 
-    model = SpectralCoclustering(n_clusters=k, random_state=seed,
-                                 svd_method='arpack')
+    model = SeededSpectralCC(n_clusters=k, random_state=seed, svd_method="arpack")
     try:
         model.fit(X_sp)
         return model.row_labels_
@@ -313,7 +321,7 @@ def atom_spectralcc(X_sub, k, seed=0):
 
 def atom_nbvd(X_sub, k, seed=0):
     """NBVD = NMTF (Long 2005)."""
-    NBVD = _load_nmtfcoclust_model("NMTFcoclust_NBVD.py", "NBVD")
+    NBVD = _load_nmtfcoclust_model("NMTFcoclust_NBVD.py", "NBVD", seed)
     X_dense = X_sub.toarray() if sparse.issparse(X_sub) else np.asarray(X_sub)
     model = NBVD(n_row_clusters=k, n_col_clusters=k,
                  max_iter=100, n_init=1, tol=1e-9, random_state=seed)
@@ -323,7 +331,7 @@ def atom_nbvd(X_sub, k, seed=0):
 
 def atom_onm3f(X_sub, k, seed=0):
     """ONM3F = ONMTF with Lagrange multipliers (Ding 2006)."""
-    ONM3F = _load_nmtfcoclust_model("NMTFcoclust_ONM3F.py", "ONM3F")
+    ONM3F = _load_nmtfcoclust_model("NMTFcoclust_ONM3F.py", "ONM3F", seed)
     X_dense = X_sub.toarray() if sparse.issparse(X_sub) else np.asarray(X_sub)
     model = ONM3F(n_row_clusters=k, n_col_clusters=k,
                   max_iter=100, n_init=1, tol=1e-9, random_state=seed)
@@ -333,7 +341,7 @@ def atom_onm3f(X_sub, k, seed=0):
 
 def atom_onmtf(X_sub, k, seed=0):
     """ONMTF (Yoo 2010)."""
-    ONMTF = _load_nmtfcoclust_model("NMTFcoclust_ONMTF.py", "ONMTF")
+    ONMTF = _load_nmtfcoclust_model("NMTFcoclust_ONMTF.py", "ONMTF", seed)
     X_dense = X_sub.toarray() if sparse.issparse(X_sub) else np.asarray(X_sub)
     model = ONMTF(n_row_clusters=k, n_col_clusters=k,
                   max_iter=100, n_init=1, tol=1e-9, random_state=seed)
@@ -343,7 +351,7 @@ def atom_onmtf(X_sub, k, seed=0):
 
 def atom_pnmtf(X_sub, k, seed=0):
     """Penalized NMTF (Wang 2017)."""
-    PNMTF = _load_nmtfcoclust_model("NMTFcoclust_PNMTF.py", "PNMTF")
+    PNMTF = _load_nmtfcoclust_model("NMTFcoclust_PNMTF.py", "PNMTF", seed)
     X_dense = X_sub.toarray() if sparse.issparse(X_sub) else np.asarray(X_sub)
     model = PNMTF(n_row_clusters=k, n_col_clusters=k,
                   tau=0.5, eta=0.5, gamma=0.1,
@@ -354,15 +362,15 @@ def atom_pnmtf(X_sub, k, seed=0):
 
 def atom_fnmf(X_sub, k, seed=0):
     """Fast NMF (Kim & Park 2011) via ANLS-BPP. Row labels via argmax(W)."""
-    nonnegfac_dir = BASELINES_DIR / "nonnegfac-python"
-    if str(nonnegfac_dir) not in sys.path:
-        sys.path.insert(0, str(nonnegfac_dir))
+    if str(BASELINES_DIR) not in sys.path:
+        sys.path.insert(0, str(BASELINES_DIR))
     from nonnegfac.nmf import NMF_ANLS_BLOCKPIVOT
 
     X_dense = X_sub.toarray() if sparse.issparse(X_sub) else np.asarray(X_sub)
-    np.random.seed(seed)
+    rng = np.random.RandomState(seed)
+    init = (rng.rand(X_dense.shape[0], k), rng.rand(X_dense.shape[1], k))
     solver = NMF_ANLS_BLOCKPIVOT(default_max_iter=100)
-    W, H, info = solver.run(X_dense, k, verbose=-1)
+    W, H, info = solver.run(X_dense, k, init=init, verbose=-1)
     return np.argmax(W, axis=1)
 
 

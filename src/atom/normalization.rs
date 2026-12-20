@@ -5,9 +5,9 @@ use super::update_rules::nan_to_num;
 /// Standard normalization (used by NBVD, ONM3F, ONMTF):
 ///   DF = diag(F.sum(axis=0) ^ -0.5)
 ///   F  = F * DF
-///   S  = F^T * X * G
 ///   DG = diag(G.sum(axis=0) ^ -0.5)
 ///   G  = G * DG
+///   S  = F^T * X * G
 pub fn normalize_standard(
     x: &Array2<f64>,
     f: &mut Array2<f64>,
@@ -22,9 +22,6 @@ pub fn normalize_standard(
         f.column_mut(j).mapv_inplace(|v| v * scale);
     }
 
-    // S = F^T * X * G
-    *s = f.t().dot(x).dot(&*g);
-
     // DG = diag(col_sums^{-0.5})
     let g_col_sums = g.sum_axis(Axis(0));
     let dg: Array1<f64> = g_col_sums.mapv(|v| if v.abs() < 1e-30 { 0.0 } else { v.powf(-0.5) });
@@ -33,8 +30,11 @@ pub fn normalize_standard(
     }
 
     nan_to_num(f);
-    nan_to_num(s);
     nan_to_num(g);
+
+    // Project onto the normalized factors, including the scaling of G.
+    *s = f.t().dot(x).dot(&*g);
+    nan_to_num(s);
 }
 
 /// PNMTF normalization variant:
@@ -74,4 +74,23 @@ pub fn normalize_pnmtf(f: &mut Array2<f64>, s: &mut Array2<f64>, g: &mut Array2<
     nan_to_num(f);
     nan_to_num(s);
     nan_to_num(g);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::array;
+
+    #[test]
+    fn standard_projects_onto_both_normalized_factors() {
+        let x = array![[1., 2.], [3., 4.]];
+        let mut f = array![[4., 0.], [0., 9.]];
+        let mut g = array![[1., 0.], [0., 4.]];
+        let mut s = Array2::zeros((2, 2));
+        normalize_standard(&x, &mut f, &mut s, &mut g);
+
+        assert_eq!(f, array![[2., 0.], [0., 3.]]);
+        assert_eq!(g, array![[1., 0.], [0., 2.]]);
+        assert_eq!(s, array![[2., 8.], [9., 24.]]);
+    }
 }

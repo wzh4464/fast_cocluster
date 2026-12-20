@@ -20,6 +20,9 @@ use linfa_clustering::KMeans;
 use ndarray::Array2;
 use std::time::Instant;
 
+#[path = "common/rcv1.rs"]
+mod rcv1;
+
 fn calculate_nmi(true_labels: &[usize], pred_labels: &[usize]) -> f64 {
     let n = true_labels.len() as f64;
     if n < 2.0 { return 0.0; }
@@ -110,13 +113,9 @@ fn main() {
 
     let matrix = Matrix::new(array);
     let k = 4;
-    let num_threads = 16;
     let tp = 20;  // optimized from sweep (was 10)
-    // Row-only partitioning (n_blocks=1): keeps full vocabulary for each block.
-    // Column partitioning destroys sparse TF-IDF signal — each doc has ~76 non-zero
-    // features out of 47k, so random column splits leave too few features per block
-    // for spectral co-clustering to find structure (NMI collapses to ~0).
-    let (m_blocks, n_blocks) = (8, 1);
+    let (m_blocks, n_blocks, num_threads) = rcv1::row_partition_settings(rows, cols);
+    println!("DiMergeCo: {m_blocks}x{n_blocks} blocks, {num_threads} workers, T_p={tp}");
 
     println!("\n{}", "=".repeat(80));
     println!("Method              Standalone                    DiMergeCo");
@@ -126,7 +125,7 @@ fn main() {
     // Spectral
     {
         let start = Instant::now();
-        let clusterer = ClustererAdapter::new(SVDClusterer::new(k, 0.1));
+        let clusterer = SVDClusterer::new(k, 0.1);
         let standalone_result = match clusterer.cluster_local(&matrix.data) {
             Ok(subs) => {
                 let pred = extract_labels(&subs, rows, k);
@@ -136,7 +135,7 @@ fn main() {
         };
 
         let start = Instant::now();
-        let local = ClustererAdapter::new(SVDClusterer::new(k, 0.1));
+        let local = SVDClusterer::new(k, 0.1);
         let dimerge_result = match DiMergeCoClusterer::new(k, rows, 0.05, local, HierarchicalMergeConfig::default(), num_threads, tp, m_blocks, n_blocks) {
             Ok(c) => match c.run(&matrix) {
                 Ok(result) => {

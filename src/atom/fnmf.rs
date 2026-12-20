@@ -53,9 +53,8 @@ impl FnmfClusterer {
 
     /// Run multi-init ANLS-BPP and return (row_labels, col_labels, rel_error).
     ///
-    /// This directly returns `argmax(W)` / `argmax(H)` labels, matching
-    /// the Python baseline (Kim & Park 2011).  Use this for standalone
-    /// evaluation instead of going through `cluster_local` → submatrices.
+    /// With equal cluster counts this returns `argmax(W)` / `argmax(H)`.
+    /// For unequal counts, the smaller side uses the strongest rank-one terms.
     pub fn fit_labels(&self, x: &Array2<f64>) -> (Vec<usize>, Vec<usize>, f64) {
         let base_seed = self.seed.unwrap_or(42);
         let mut best_w = None;
@@ -75,10 +74,28 @@ impl FnmfClusterer {
         let w = best_w.unwrap();
         let h = best_h.unwrap();
 
-        let row_labels = argmax_axis1(&w.slice(ndarray::s![.., ..self.n_row_clusters]).to_owned());
-        let col_labels = argmax_axis1(&h.slice(ndarray::s![.., ..self.n_col_clusters]).to_owned());
+        if self.n_row_clusters == self.n_col_clusters {
+            return (argmax_axis1(&w), argmax_axis1(&h), best_error);
+        }
 
-        (row_labels, col_labels, best_error)
+        // ||w_j h_j^T||_F² = ||w_j||² ||h_j||² is invariant to paired rescaling.
+        let mut terms: Vec<_> = (0..w.ncols())
+            .map(|j| {
+                let (wj, hj) = (w.column(j), h.column(j));
+                (j, wj.dot(&wj) * hj.dot(&hj))
+            })
+            .collect();
+        terms.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let selected: Vec<_> = terms
+            .iter()
+            .take(self.n_row_clusters.min(self.n_col_clusters))
+            .map(|&(j, _)| j)
+            .collect();
+        if self.n_row_clusters < self.n_col_clusters {
+            (argmax_axis1(&w.select(Axis(1), &selected)), argmax_axis1(&h), best_error)
+        } else {
+            (argmax_axis1(&w), argmax_axis1(&h.select(Axis(1), &selected)), best_error)
+        }
     }
 
     /// Run a single ANLS-BPP factorization
@@ -156,31 +173,7 @@ impl LocalClusterer for FnmfClusterer {
         &self,
         matrix: &'a Array2<f64>,
     ) -> Result<Vec<Submatrix<'a, f64>>, Box<dyn Error>> {
-        let base_seed = self.seed.unwrap_or(42);
-        let mut best_w = None;
-        let mut best_h = None;
-        let mut best_error = f64::INFINITY;
-
-        for init_idx in 0..self.n_init {
-            let seed = base_seed.wrapping_add(init_idx as u64);
-            let (w, h, error) = self.fit_single(matrix, seed);
-            if error < best_error {
-                best_error = error;
-                best_w = Some(w);
-                best_h = Some(h);
-            }
-        }
-
-        let w = best_w.unwrap();
-        let h = best_h.unwrap();
-
-        // Row labels from W, col labels from H
-        // For co-clustering, we need separate row and col cluster counts
-        // Use first n_row_clusters columns of W for row labels
-        // and first n_col_clusters columns of H for col labels
-        let row_labels = argmax_axis1(&w.slice(ndarray::s![.., ..self.n_row_clusters]).to_owned());
-        let col_labels = argmax_axis1(&h.slice(ndarray::s![.., ..self.n_col_clusters]).to_owned());
-
+        let (row_labels, col_labels, _) = self.fit_labels(matrix);
         Ok(build_submatrices_from_labels(
             matrix,
             &row_labels,
@@ -195,6 +188,25 @@ impl LocalClusterer for FnmfClusterer {
 mod tests {
     use super::*;
     use crate::atom::test_utils::{check_block_labels, make_block_diagonal};
+
+    #[test]
+    fn asymmetric_labels_keep_the_dominant_components_on_either_axis() {
+        let x = make_block_diagonal();
+        for (n_rows, n_cols) in [(2, 3), (3, 2)] {
+            let mut clusterer = FnmfClusterer::with_clusters(n_rows, n_cols, 10);
+            clusterer.seed = Some(0);
+            let (rows, cols, _) = clusterer.fit_labels(&x);
+            let reduced = if n_rows < n_cols { rows } else { cols };
+            assert!(check_block_labels(&reduced, 10), "{reduced:?}");
+            let blocks = clusterer.cluster_local(&x).unwrap();
+            assert!(!blocks.is_empty());
+            for block in blocks {
+                let indices = if n_rows < n_cols { block.row_indices } else { block.col_indices };
+                assert_eq!(indices.len(), 10);
+                assert!(indices.iter().all(|i| i / 10 == indices[0] / 10));
+            }
+        }
+    }
 
     #[test]
     fn test_fnmf_block_diagonal() {

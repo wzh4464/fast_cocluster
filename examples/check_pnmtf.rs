@@ -3,9 +3,8 @@
 //! Runs Rust PNMTF on Classic4 with seeds 0-9, compares NMI/ARI against Python baselines.
 //! Run: cargo run --release --example check_pnmtf
 
-use fast_cocluster::atom::pnmtf::PnmtfClusterer;
-use fast_cocluster::atom::TriFactorConfig;
-use fast_cocluster::dimerge_co::parallel_coclusterer::LocalClusterer;
+use fast_cocluster::atom::pnmtf::PnmtfUpdater;
+use fast_cocluster::atom::tri_factor_base::{run_tri_factorization, TriFactorConfig};
 use ndarray::Array2;
 
 fn load_classic4() -> Result<(Array2<f64>, Vec<usize>), Box<dyn std::error::Error>> {
@@ -136,16 +135,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             seed: Some(seed),
             timeout_secs: None,
         };
-        let clusterer = PnmtfClusterer::with_config(config, 0.1, 0.1, 0.1);
-        let submatrices = clusterer.cluster_local(&x)?;
-
-        // Extract row labels from submatrices
-        let mut pred_labels = vec![0usize; x.nrows()];
-        for (cid, sub) in submatrices.iter().enumerate() {
-            for &r in &sub.row_indices {
-                pred_labels[r] = cid;
-            }
-        }
+        let updater = PnmtfUpdater {
+            tau: 0.1,
+            eta: 0.1,
+            gamma: 0.1,
+        };
+        let pred_labels = run_tri_factorization(&config, &updater, &x).row_labels;
 
         let nmi = calculate_nmi(&true_labels, &pred_labels);
         let ari = calculate_ari(&true_labels, &pred_labels);
